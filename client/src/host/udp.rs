@@ -319,10 +319,24 @@ impl Udp {
     }
 }
 
+#[cfg(windows)]
 fn raise_priority() {
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+/// The pacer thread must not be preempted either; same reasoning as in `session.rs`.
+#[cfg(not(windows))]
+fn raise_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        let _ = setpriority(PRIO_PROCESS, 0, -5);
     }
 }
 

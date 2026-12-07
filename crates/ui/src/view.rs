@@ -99,6 +99,7 @@ fn os_name(os: Option<u8>) -> &'static str {
     match os {
         Some(OS_MAC) => "Mac",
         Some(OS_WINDOWS) => "Windows",
+        Some(uulan_core::proto::OS_LINUX) => "Linux",
         _ => "",
     }
 }

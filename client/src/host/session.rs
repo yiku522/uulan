@@ -355,7 +355,12 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         Err(e) => {
             log(format!("failed to start: {e:#}"));
             // 4: the viewer says how to fix it (install the system service).
-            ack_error(&mut rd, if e.is::<super::capture::SecureDesktop>() { 4 } else { 3 });
+            #[cfg(windows)]
+            let secure = e.is::<super::capture::SecureDesktop>();
+            // Linux has no secure desktop: capture either works or it does not.
+            #[cfg(not(windows))]
+            let secure = false;
+            ack_error(&mut rd, if secure { 4 } else { 3 });
             session.stop("start failed", 0);
             server.finished(&session);
             return;
@@ -581,9 +586,17 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
                         cb.withdraw_files();
                     } else {
                         let weak = Arc::downgrade(s);
+                        #[cfg(windows)]
                         let link = crate::win::clipfiles::ClipLink::Dynamic(Arc::new(move |timeout| {
                             weak.upgrade().and_then(|s| s.wait_file_link(timeout))
                         }));
+                        // Linux has no virtual-file clipboard: the paths exist on this PC and the
+                        // viewer reads them over the file channel, so the link is a no-op token.
+                        #[cfg(not(windows))]
+                        let link = {
+                            let _ = &weak;
+                            super::clipboard::ClipLink
+                        };
                         cb.offer_files(clip, link);
                     }
                 }
@@ -594,6 +607,19 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
     }
 }
 
+/// Whether this capture path can produce 4:4:4 at `size`. On Windows that is a question for the
+/// GPU video processor; on Linux the answer is already known (the encoder is 4:2:0 only), and the
+/// capability probe takes a Direct3D format constant that does not exist there.
+#[cfg(windows)]
+fn allow_444(cap: &Capture, size: (u32, u32)) -> bool {
+    cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, size)
+}
+
+#[cfg(not(windows))]
+fn allow_444(_cap: &Capture, _size: (u32, u32)) -> bool {
+    false
+}
+
 struct VideoInit {
     size: (u32, u32),
     hevc: bool,
@@ -602,10 +628,28 @@ struct VideoInit {
     adapter: String,
 }
 
+#[cfg(windows)]
 fn raise_priority() {
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+/// The capture→encode→send path is the one that must not be preempted. Windows sets
+/// THREAD_PRIORITY_HIGHEST; Linux drops to a small negative nice value (SCHED_OTHER, still a
+/// normal process, no root needed for -5) which has the same effect against other desktop work.
+#[cfg(not(windows))]
+fn raise_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // `setpriority(PRIO_PROCESS, 0, -5)`: 0 = the calling thread's process; failures are
+        // expected without CAP_SYS_NICE and are not worth a log line.
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        let _ = setpriority(PRIO_PROCESS, 0, -5);
     }
 }
 
@@ -622,7 +666,9 @@ fn video_main(
 ) {
     // Declared first, so it is released last: after the encoder and the capture below.
     let (_gate, waited) = PipelineGate::acquire(Duration::from_secs(3));
+    #[cfg(windows)]
     let _com = crate::win::ComGuard::init();
+    #[cfg(windows)]
     let _mf = match crate::win::MfGuard::startup() {
         Ok(m) => m,
         Err(e) => {
@@ -650,7 +696,7 @@ fn video_main(
         let size = if vp.is_some() { window_size(cap.native, base, vp) } else { base };
         let (fps, kbps) = (ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed));
         let mut want_444 = hevc && want_444;
-        if want_444 && !cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, size) {
+        if want_444 && !allow_444(&cap, size) {
             log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
             want_444 = false;
         }

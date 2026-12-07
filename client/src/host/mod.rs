@@ -1,24 +1,49 @@
-//! Windows host: shares this PC's screen with a uulan viewer (Windows or Mac), speaking the
-//! same protocol v2 as the Mac host (see PROTOCOL.md).
+//! The host: shares this PC's screen with a uulan viewer, speaking protocol v2 (see
+//! PROTOCOL.md). One implementation, two backends.
 //!
-//! Desktop Duplication -> D3D11 video processor (NV12) -> hardware MFT encoder -> paced UDP,
-//! with SendInput for keyboard/mouse, WASAPI loopback for sound and clipboard sync.
+//! What is platform-locked is only the backend: capture, encode, input injection, display
+//! enumeration, clipboard, cursor and audio. The session loop (`session.rs`), the rate control
+//! (`adapt.rs`) and the paced UDP sender (`udp.rs`) carry no platform code worth speaking of, so
+//! both platforms share them verbatim and provide their own versions of the backend modules
+//! under the same names.
+//!
+//! * **Windows**: Desktop Duplication -> D3D11 video processor (NV12) -> hardware MFT encoder,
+//!   `SendInput` for keyboard/mouse, WASAPI loopback for sound.
+//! * **Linux**: XShm (or the ScreenCast portal) -> CPU BGRA -> ffmpeg, `/dev/uinput` for
+//!   keyboard/mouse, PulseAudio/PipeWire monitor for sound. See `linux/mod.rs`.
 
 mod adapt;
+#[cfg(windows)]
 mod audio;
+#[cfg(windows)]
 mod capture;
+#[cfg(windows)]
 mod clipboard;
+#[cfg(windows)]
 mod cursor;
+#[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
 mod displays;
+#[cfg(windows)]
 mod encoder;
+#[cfg(windows)]
 mod input;
+#[cfg(windows)]
 pub(crate) use input::self_elevated;
+#[cfg(windows)]
 mod nvenc;
+#[cfg(windows)]
 mod privacy;
+#[cfg(windows)]
 pub mod service;
+#[cfg(target_os = "linux")]
+mod linux;
 mod session;
 mod udp;
+
+#[cfg(target_os = "linux")]
+pub use linux::{audio, capture, clipboard, cursor, desktop, displays, encoder, input, privacy};
 
 use crate::proto::*;
 use anyhow::{Context, Result};
@@ -154,6 +179,7 @@ impl Server {
 
 /// Where files from the viewer go: the Downloads folder of the user at this PC (the system
 /// host: of the signed-in user; at the sign-in screen, the public Downloads).
+#[cfg(windows)]
 pub(crate) fn user_downloads() -> std::path::PathBuf {
     if !system_mode() {
         return crate::win::shell::downloads(None);
@@ -166,6 +192,7 @@ pub(crate) fn user_downloads() -> std::path::PathBuf {
 
 /// Where files the viewer pastes are staged: the signed-in user's temp folder (Explorer, running
 /// as that user, copies them from there).
+#[cfg(windows)]
 pub(crate) fn user_stage() -> std::path::PathBuf {
     let temp = if !system_mode() {
         crate::win::shell::user_temp(None)
@@ -180,6 +207,7 @@ pub(crate) fn user_stage() -> std::path::PathBuf {
 
 /// What the viewer may browse on this PC: the signed-in user's folders and the drives, read as
 /// that user (the system host impersonates them; at the sign-in screen, nothing).
+#[cfg(windows)]
 pub(crate) fn browse() -> std::sync::Arc<crate::files::Browse> {
     struct Impersonating;
     impl Drop for Impersonating {
@@ -207,6 +235,7 @@ pub(crate) fn browse() -> std::sync::Arc<crate::files::Browse> {
 }
 
 /// Shows a received file in Explorer, on this PC's screen (the viewer sees it there).
+#[cfg(windows)]
 pub(crate) fn reveal(p: &std::path::Path) {
     if !system_mode() {
         return crate::win::shell::reveal(p);
@@ -218,10 +247,12 @@ pub(crate) fn reveal(p: &std::path::Path) {
 }
 
 /// Files and folders copied in Explorer.
+#[cfg(windows)]
 pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
     crate::win::shell::clipboard_files()
 }
 
+#[cfg(windows)]
 /// Grants SYSTEM / Administrators / interactive desktop users local COM access so Explorer in
 /// the user's session can read virtual clipboard `IDataObject` / `IStream` served by `--system-host`.
 fn ensure_com_security() {
@@ -314,6 +345,7 @@ fn ensure_com_security() {
     }
 }
 
+#[cfg(windows)]
 fn process_setup() {
     unsafe {
         use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -336,7 +368,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     udp.start();
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))
         .with_context(|| format!("TCP 端口 {} 已被占用（另一个被控端在运行？）", opts.port))?;
-    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+    let name = machine_name();
     let enabled = Arc::new(AtomicBool::new(true));
     let server = Arc::new(Server {
         password: Mutex::new(opts.password.clone()),
@@ -386,6 +418,7 @@ pub fn run(opts: HostOptions) -> Result<()> {
 /// rounds a second, smaller one, like a window-sized stream), keeps the encoder busy for `ms`
 /// and closes everything, logging the times to %APPDATA%\uulan\switch-test.log (not
 /// host.log: a running host is writing that one).
+#[cfg(windows)]
 pub fn switch_test(rounds: u32, ms: u64) {
     use std::sync::atomic::{AtomicU32, AtomicU64};
     use std::time::{Duration, Instant};
@@ -473,6 +506,7 @@ pub fn switch_test(rounds: u32, ms: u64) {
 }
 
 /// --host-probe: what this PC can capture and encode.
+#[cfg(windows)]
 pub fn probe() {
     process_setup();
     open_log();
@@ -531,9 +565,172 @@ fn start_discovery(port: u16, tcp_port: u16, name: String, enabled: Arc<AtomicBo
             for (ip, kind) in links {
                 w.bytes(&ip.octets()).u8(kind);
             }
-            w.u8(OS_WINDOWS);
+            w.u8(HOST_OS);
             let _ = sock.send_to(&w.0, from);
         }
     })?;
     Ok(())
+}
+
+/// The OS byte this host announces in HelloAck and in discovery replies.
+#[cfg(windows)]
+const HOST_OS: u8 = OS_WINDOWS;
+#[cfg(target_os = "linux")]
+const HOST_OS: u8 = OS_LINUX;
+
+/// The name the viewer shows for this PC.
+#[cfg(windows)]
+fn machine_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into())
+}
+
+#[cfg(target_os = "linux")]
+fn machine_name() -> String {
+    // The distribution's own name is friendlier than the kernel hostname in a LAN list, and it is
+    // what a person recognises when picking a machine; the hostname is the fallback.
+    let pretty = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+            .map(|v| v.trim_matches('"').to_string())
+    });
+    let host = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty());
+    match (host, pretty) {
+        (Some(h), Some(_)) => h,
+        (None, Some(p)) => p,
+        (Some(h), None) => h,
+        (None, None) => std::env::var("HOSTNAME").unwrap_or_else(|_| "Linux".into()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linux: the same four file helpers, without the Windows impersonation machinery.
+// ---------------------------------------------------------------------------------------------
+
+/// Where files from the viewer go: `~/Downloads` (created on first use).
+#[cfg(target_os = "linux")]
+pub(crate) fn user_downloads() -> std::path::PathBuf {
+    let home = home_dir();
+    let dl = home.join("Downloads");
+    let _ = std::fs::create_dir_all(&dl);
+    dl
+}
+
+/// Where files the viewer pastes are staged: the same downloads folder, so a paste lands
+/// somewhere the user can find afterwards even if the paste itself does not happen.
+#[cfg(target_os = "linux")]
+pub(crate) fn user_stage() -> std::path::PathBuf {
+    crate::files::stage_root(&user_downloads())
+}
+
+#[cfg(target_os = "linux")]
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/tmp".into())
+}
+
+/// What the viewer may browse on this PC: the home folder and the mounted filesystems.
+#[cfg(target_os = "linux")]
+pub(crate) fn browse() -> std::sync::Arc<crate::files::Browse> {
+    use crate::files::{DirEntry, EntryKind};
+    std::sync::Arc::new(crate::files::Browse {
+        places: Box::new(|| {
+            let mut v = Vec::new();
+            let home = home_dir();
+            let mut place = |name: &str, sub: Option<&str>| {
+                let p = match sub {
+                    Some(s) => home.join(s),
+                    None => home.clone(),
+                };
+                if p.is_dir() {
+                    v.push(DirEntry {
+                        name: name.into(),
+                        path: p.to_string_lossy().into_owned(),
+                        kind: EntryKind::Place,
+                        size: 0,
+                        modified_ms: 0,
+                    });
+                }
+            };
+            place("主目录", None);
+            place("桌面", Some("Desktop"));
+            place("文档", Some("Documents"));
+            place("下载", Some("Downloads"));
+            // Mounted volumes, as the "drives" of this PC.
+            if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
+                let mut seen = std::collections::HashSet::new();
+                for line in text.lines() {
+                    let mut it = line.split_whitespace();
+                    let Ok(mount) = it.nth(1).ok_or(()) else { continue };
+                    let fstype = match it.next() {
+                        Some(f) => f,
+                        None => continue,
+                    };
+                    if !matches!(fstype, "ext4" | "ext3" | "btrfs" | "xfs" | "vfat" | "exfat" | "ntfs" | "ntfs3" | "f2fs")
+                        || seen.contains(mount)
+                        || mount == "/"
+                    {
+                        continue;
+                    }
+                    seen.insert(mount.to_string());
+                    v.push(DirEntry {
+                        name: mount.to_string(),
+                        path: mount.to_string(),
+                        kind: EntryKind::Drive,
+                        size: 0,
+                        modified_ms: 0,
+                    });
+                }
+            }
+            v
+        }),
+        access: Box::new(|| Ok(Box::new(()))),
+    })
+}
+
+/// Shows a received file in the desktop's file manager.
+#[cfg(target_os = "linux")]
+pub(crate) fn reveal(p: &std::path::Path) {
+    // `xdg-open` on the containing folder is the one call every desktop environment honours.
+    let dir = p.parent().unwrap_or(p);
+    if let Err(e) = std::process::Command::new("xdg-open").arg(dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+        log(format!("can't show {} in the file manager: {e}", dir.display()));
+    }
+}
+
+/// Files and folders copied in the file manager: the `text/uri-list` of the clipboard.
+#[cfg(target_os = "linux")]
+pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
+    crate::host::clipboard::copied_files()
+}
+
+/// Linux has no per-process DPI awareness switch and no COM to set up: XShm and the portal both
+/// work in physical device pixels already.
+#[cfg(target_os = "linux")]
+fn process_setup() {}
+
+/// `--host-probe` on Linux: displays, capture backends, encoders.
+#[cfg(target_os = "linux")]
+pub fn probe() {
+    open_log();
+    log(format!("session: {}", match displays::server() {
+        displays::Server::X11 => "X11",
+        displays::Server::Wayland => "Wayland",
+    }));
+    for d in displays::all() {
+        log(format!(
+            "display {} \"{}\" {} {}×{} at ({},{}){} on {} (vendor {:04X})",
+            d.id, d.name, d.device, d.width(), d.height(), d.rect.left, d.rect.top,
+            if d.main { " main" } else { "" }, d.adapter, d.vendor
+        ));
+        match capture::Capture::new(&d) {
+            Ok(c) => {
+                log(format!("    capture ok: {} native {}×{}", c.setup, c.native.0, c.native.1));
+                drop(c);
+            }
+            Err(e) => log(format!("    capture FAILED: {e:#}")),
+        }
+    }
+    for e in encoder::describe() {
+        log(format!("encoder {e}"));
+    }
+    log(format!("input backend: {}", crate::host::input::describe()));
 }

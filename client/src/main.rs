@@ -8,10 +8,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod host;
 #[cfg(windows)]
 mod host_backend;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
@@ -20,7 +22,6 @@ mod setup;
 mod win;
 
 use uulan_core::{config, discovery, headless, net, proto, session};
-#[cfg(windows)]
 use uulan_core::files;
 
 use anyhow::{bail, Context, Result};
@@ -229,7 +230,7 @@ fn main() {
     if !args.is_empty() {
         win::attach_console();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if args.first().is_some_and(|a| a == "--host-probe") {
         host::probe();
         return;
@@ -261,7 +262,7 @@ fn main() {
         }
         return;
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if args.first().is_some_and(|a| a == "--host") {
         if let Err(e) = run_host(&args[1..]) {
             fail(&format!("{e:#}"));
@@ -339,9 +340,15 @@ fn platform() -> uulan_ui::Platform {
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = Some(Arc::new(host_backend::WinHost::default()));
     #[cfg(not(windows))]
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = None;
+    #[cfg(windows)]
+    let (device_name, os) = (std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()), proto::OS_WINDOWS);
+    #[cfg(target_os = "linux")]
+    let (device_name, os) = (linux::device_name(), proto::OS_LINUX);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let (device_name, os) = (std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Mac".into()), proto::OS_MAC);
     uulan_ui::Platform {
-        device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
-        os: if cfg!(windows) { proto::OS_WINDOWS } else { proto::OS_MAC },
+        device_name,
+        os,
         hevc_available: Arc::new(hevc_available),
         run_session: Arc::new(run_session),
         host,
@@ -396,6 +403,11 @@ fn run_host(args: &[String]) -> Result<()> {
         bail!("--host needs --password");
     }
     mac::run_host_cli(port, &password)
+}
+
+#[cfg(target_os = "linux")]
+fn run_host(args: &[String]) -> Result<()> {
+    linux::run_host(args)
 }
 
 #[cfg(windows)]

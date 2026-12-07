@@ -165,6 +165,9 @@ pub const DEFAULT_PORT: u16 = 47800;
 /// replies (absent = macOS, from hosts that predate it).
 pub const OS_MAC: u8 = 0;
 pub const OS_WINDOWS: u8 = 1;
+/// Linux (`--host` on a desktop distribution). Same value the Mac and Windows viewers show as
+/// "Linux"; older viewers that only know Mac/Windows draw it as anything that is not Windows.
+pub const OS_LINUX: u8 = 2;
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);
